@@ -136,7 +136,7 @@ function addPrefix(code) {
 
 /* JSONP 请求（腾讯行情接口支持跨域 JSONP） */
 let jpSeq = 0;
-function jsonp(url, timeout = 15000) {
+function jsonp(url, timeout = 25000) {
   return new Promise((resolve, reject) => {
     const cb = "jp_cb_" + (++jpSeq) + "_" + Math.random().toString(36).slice(2, 7);
     const s = document.createElement("script");
@@ -161,9 +161,9 @@ async function withRetry(fn, tries = 3) {
 /* 抓K线：period = day / month；返回 [{日期,开,收,高,低,量,额}, ...]
    三个腾讯接口域名自动切换，某个被风控时自动用下一个 */
 const KLINE_HOSTS = [
-  "https://ifzq.gtimg.cn/appstock/app/fqkline/get",
-  "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get",
-  "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+  "https://ifzq.gtimg.cn/appstock/app/newfqkline/get",
+  "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get",
+  "https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get"
 ];
 let hostIdx = 0;
 async function fetchKline(code, period = "day", count = 160) {
@@ -172,7 +172,7 @@ async function fetchKline(code, period = "day", count = 160) {
   for (let h = 0; h < KLINE_HOSTS.length; h++) {
     const host = KLINE_HOSTS[(hostIdx + h) % KLINE_HOSTS.length];
     try {
-      data = await withRetry(() => jsonp(`${host}?param=${sym},${period},,,${count},qfq`), 2);
+      data = await withRetry(() => jsonp(`${host}?param=${sym},${period},,,${count},qfq`), 3);
       hostIdx = KLINE_HOSTS.indexOf(host);   // 记住可用的域名
       break;
     } catch (e) { lastErr = e; }
@@ -505,7 +505,8 @@ async function runFunc(funcKey) {
     const names = await fetchNames(codes).catch(() => ({}));
     logMsg(`名称获取完成（${Object.keys(names).length} 只），开始抓K线……`);
 
-    const results = [], fails = [];
+    const results = [];
+    let fails = [];
     const worker = async code => {
       if (funcKey === "rsi5")  return await analyzeRsi5(code);
       if (funcKey === "ma")    return await analyzeMa(code, +$("p-ma-days").value || 5);
@@ -513,12 +514,28 @@ async function runFunc(funcKey) {
       if (funcKey === "yang")  return await analyzeYang(code, +$("p-yang-days").value || 3, +$("p-yang-vol").value || 2);
       if (funcKey === "month") return await analyzeMonth(code);
     };
-    await runQueue(codes, worker, 5, (code, res, err, done) => {
-      if (res) results.push(res);
-      else fails.push([code, names[code] || "", String(err && err.message || err)]);
-      if (done % 10 === 0 || done === codes.length) setProgress(done, codes.length, fname);
-      if (err) logMsg(`  ✗ [${done}/${codes.length}] ${code} 失败：${err && err.message || err}`);
-    });
+    // 主抓取 + 最多 2 轮自动补抓（和电脑脚本的重试机制一样）
+    let pending = codes.slice();
+    let doneTotal = 0;
+    for (let round = 0; round < 3 && pending.length; round++) {
+      if (round > 0) {
+        logMsg(`⏳ 6 秒后自动补抓 ${pending.length} 只失败股票（第 ${round} 轮补抓）……`);
+        await new Promise(r => setTimeout(r, 6000));
+      }
+      const passFails = [];
+      await runQueue(pending, worker, round === 0 ? 5 : 3, (code, res, err) => {
+        doneTotal++;
+        if (res) results.push(res);
+        else {
+          passFails.push([code, names[code] || "", String(err && err.message || err)]);
+          logMsg(`  ✗ ${code} ${names[code] || ""} 失败：${err && err.message || err}`);
+        }
+        if (doneTotal % 10 === 0 || doneTotal >= codes.length)
+          setProgress(Math.min(doneTotal, codes.length), codes.length, fname);
+      });
+      fails = passFails;
+      pending = passFails.map(f => f[0]);
+    }
     setProgress(codes.length, codes.length, fname);
 
     if (!results.length) { logMsg("全部失败，请检查网络后重试"); alert("全部抓取失败，请检查网络"); return; }
