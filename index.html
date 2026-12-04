@@ -82,8 +82,19 @@
       </div>
     </button>
 
+    <button class="func-btn" data-func="yangkdj">
+      <div class="func-title">⑤ 连续阳线 + KDJ/RSI6 不超热</div>
+      <div class="func-desc">筛出连续N天收阳线、KDJ的J值不超阈值、RSI6不超阈值、且成交额不超过10日均额M倍的股票（四条件同时满足）</div>
+      <div class="func-params">
+        <label>连续 <input type="number" id="p-yk-days" value="3" step="1"> 天阳线</label>
+        <label>J ≤ <input type="number" id="p-yk-j" value="70" step="1"></label>
+        <label>RSI6 ≤ <input type="number" id="p-yk-rsi" value="65" step="1"></label>
+        <label>放量上限 <input type="number" id="p-yk-vol" value="2" step="0.1"> 倍</label>
+      </div>
+    </button>
+
     <button class="func-btn" data-func="month">
-      <div class="func-title">⑤ 月线RSI6低于阈值</div>
+      <div class="func-title">⑥ 月线RSI6低于阈值</div>
       <div class="func-desc">用上市以来全部月K算月线RSI6（同花顺月线口径），筛出低于阈值的股票</div>
       <div class="func-params"><label>月线RSI6阈值 <input type="number" id="p-month-th" value="20" step="1"></label></div>
     </button>
@@ -448,6 +459,80 @@ function buildMonthSheets(rows, fails, names, th) {
     "获取失败": [["代码","名称","原因"], ...fails]
   };
 }
+
+/* ⑥ 连续阳线 + KDJ/RSI6 不超热 */
+// 同花顺/通达信 KDJ(9,3,3)：K、D 初值 50，SMA(X,3,1) 递推，J=3K-2D
+function calcKdj(kl, n = 9) {
+  const K = [], D = [], J = [];
+  let k = 50, d = 50;
+  for (let i = 0; i < kl.length; i++) {
+    let rsv = 50;                       // 窗口不足 9 根时 pandas rolling 为 NaN → fillna(50)
+    if (i >= n - 1) {
+      let lo = Infinity, hi = -Infinity;
+      for (let j = i - n + 1; j <= i; j++) { lo = Math.min(lo, kl[j].低); hi = Math.max(hi, kl[j].高); }
+      rsv = hi === lo ? 50 : (kl[i].收 - lo) / (hi - lo) * 100;
+    }
+    k = (2 * k + rsv) / 3;
+    d = (2 * d + k) / 3;
+    K.push(k); D.push(d); J.push(3 * k - 2 * d);
+  }
+  return { K, D, J };
+}
+
+async function analyzeYangKdj(code, yangDays, jMax, rsiMax, volMax) {
+  const kl = await fetchKline(code, "day", 90);
+  const volAvgDays = 10;
+  if (kl.length < 30) throw new Error("数据不足");
+  const avgAmt = rollingMean(kl.map(k => k.额), volAvgDays);
+  const rsi = calcRsiThs(kl.map(k => k.收), 6);
+  const kdj = calcKdj(kl);
+  const df = kl.map((k, i) => ({ ...k, 均额: avgAmt[i], 阳线: k.收 > k.开,
+    RSI6: rsi[i], K: kdj.K[i], D: kdj.D[i], J: kdj.J[i] }))
+    .filter(r => !isNaN(r.均额) && !isNaN(r.RSI6));
+  if (df.length < yangDays + 1) throw new Error("有效数据不足");
+
+  const tail = df.slice(-yangDays);
+  const ratios = tail.map(k => round2(k.额 / k.均额));
+  const yangOk = tail.every(k => k.阳线);
+  const volOk = ratios.every(r => r < volMax);
+  const last = df[df.length - 1], prev = df[df.length - 2];
+  const jVal = round2(last.J), rsiVal = round2(last.RSI6);
+  const hit = yangOk && volOk && jVal <= jMax && rsiVal <= rsiMax;
+  let yangCount = 0;
+  for (let i = df.length - 1; i >= 0; i--) { if (df[i].阳线) yangCount++; else break; }
+  const overview = { 代码: code, 最新日期: last.日期, 最新收盘: last.收, 连续阳线天数: yangCount,
+    J值: jVal, RSI6: rsiVal, 最新成交额倍数: round2(last.额 / last.均额), 符合: hit ? "★" : "" };
+  let detail = null;
+  if (hit) {
+    detail = { 代码: code, 起始日期: tail[0].日期, 结束日期: tail[tail.length - 1].日期,
+      最新收盘: last.收, "当日涨跌幅%": round2((last.收 - prev.收) / prev.收 * 100),
+      "多日涨幅%": round2((tail[tail.length-1].收 - tail[0].开) / tail[0].开 * 100),
+      K: round2(last.K), D: round2(last.D), J: jVal, RSI6: rsiVal,
+      每日成交额倍数: ratios.join(" / ") };
+  }
+  return { overview, detail };
+}
+
+function buildYangKdjSheets(results, fails, names, yangDays) {
+  const overviews = results.map(r => ({ ...r.overview, 名称: names[r.overview.代码] || "" }));
+  // 数据日期滞后的打备注（和电脑脚本一致）
+  const dateCount = {};
+  overviews.forEach(o => dateCount[o.最新日期] = (dateCount[o.最新日期] || 0) + 1);
+  const mode = Object.keys(dateCount).sort((a, b) => dateCount[b] - dateCount[a])[0];
+  overviews.forEach(o => o["备注"] = o.最新日期 === mode ? "" : "数据只到" + o.最新日期 + "，请稍后再跑");
+  overviews.sort((a, b) => (b.符合 === "★") - (a.符合 === "★") || b.连续阳线天数 - a.连续阳线天数 || a.代码.localeCompare(b.代码));
+  const noteMap = {};
+  overviews.forEach(o => noteMap[o.代码] = o.备注);
+  const hits = results.filter(r => r.detail)
+    .map(r => ({ ...r.detail, 名称: names[r.detail.代码] || "", 备注: noteMap[r.detail.代码] || "" }));
+  const hitCols = ["代码","名称","起始日期","结束日期","最新收盘","当日涨跌幅%","多日涨幅%","K","D","J","RSI6","每日成交额倍数","备注"];
+  const ovCols = ["代码","名称","最新日期","最新收盘","连续阳线天数","J值","RSI6","最新成交额倍数","符合","备注"];
+  return {
+    "连阳且指标不超热": [hitCols, ...hits.map(h => hitCols.map(c => h[c]))],
+    "全部股票": [ovCols, ...overviews.map(o => ovCols.map(c => o[c]))],
+    "获取失败": [["代码","名称","原因"], ...fails]
+  };
+}
 </script>
 <script>
 "use strict";
@@ -457,6 +542,7 @@ const FUNCS = {
   ma:    { name: "MA5上穿MA10",  file: "MA5金叉MA10" },
   vol:   { name: "放量筛选",     file: "放量筛选" },
   yang:  { name: "连续阳线缩量", file: "连续阳线缩量" },
+  yangkdj: { name: "连续阳线+KDJ/RSI6不超热", file: "连续阳线KDJ_RSI6" },
   month: { name: "月线RSI6",     file: "月线RSI6" }
 };
 let running = false;
@@ -512,6 +598,8 @@ async function runFunc(funcKey) {
       if (funcKey === "ma")    return await analyzeMa(code, +$("p-ma-days").value || 5);
       if (funcKey === "vol")   return await analyzeVol(code);
       if (funcKey === "yang")  return await analyzeYang(code, +$("p-yang-days").value || 3, +$("p-yang-vol").value || 2);
+      if (funcKey === "yangkdj") return await analyzeYangKdj(code, +$("p-yk-days").value || 3,
+        +$("p-yk-j").value || 70, +$("p-yk-rsi").value || 65, +$("p-yk-vol").value || 2);
       if (funcKey === "month") return await analyzeMonth(code);
     };
     // 主抓取 + 最多 2 轮自动补抓（和电脑脚本的重试机制一样）
@@ -557,6 +645,10 @@ async function runFunc(funcKey) {
       const yd = +$("p-yang-days").value || 3;
       sheets = buildYangSheets(results, fails, names, yd);
       summary = `连续${yd}阳且放量不大：${sheets["连阳缩量"].length - 1} 只`;
+    } else if (funcKey === "yangkdj") {
+      const yd = +$("p-yk-days").value || 3;
+      sheets = buildYangKdjSheets(results, fails, names, yd);
+      summary = `连续${yd}阳+指标不超热：${sheets["连阳且指标不超热"].length - 1} 只`;
     } else if (funcKey === "month") {
       const th = +$("p-month-th").value || 20;
       sheets = buildMonthSheets(results, fails, names, th);
